@@ -1,24 +1,49 @@
 type TokenSource = { token(): Promise<string | null> }
-type Op = "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "contains"
+type Op = "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "not-in" | "contains" | "array-contains" | "array-contains-any"
 export type Doc = { id: string; created_at: string; updated_at: string; [k: string]: any }
+type Order = [string, "asc" | "desc"]
 type Spec = {
   collection: string
+  id?: string
   where?: [string, Op, unknown][]
-  orderBy?: [string, "asc" | "desc"]
+  orderBy?: Order | Order[]
   limit?: number
+  limitToLast?: boolean
   offset?: number
+  startAfter?: unknown[]
+  startAt?: unknown[]
+  endBefore?: unknown[]
+  endAt?: unknown[]
+}
+
+export const FieldValue = {
+  serverTimestamp: () => ({ $op: "serverTimestamp" as const }),
+  increment: (value: number) => ({ $op: "increment" as const, value }),
+  arrayUnion: (...values: unknown[]) => ({ $op: "arrayUnion" as const, values }),
+  arrayRemove: (...values: unknown[]) => ({ $op: "arrayRemove" as const, values }),
+  delete: () => ({ $op: "delete" as const })
 }
 
 const sort = (docs: Doc[], spec: Spec) => {
-  const [f, d] = spec.orderBy ?? ["created_at", "asc"]
-  const m = d === "desc" ? -1 : 1
-  const pick = (o: Doc) => f.split(".").reduce<any>((a, k) => a?.[k], o)
+  const orders: Order[] = !spec.orderBy
+    ? [["created_at", "asc"]]
+    : Array.isArray(spec.orderBy[0])
+      ? (spec.orderBy as Order[])
+      : [spec.orderBy as Order]
+  const pick = (o: Doc, f: string) => f.split(".").reduce<any>((a, k) => a?.[k], o)
   return docs.sort((a, b) => {
-    const x = pick(a)
-    const y = pick(b)
-    return x > y ? m : x < y ? -m : 0
+    for (const [f, d] of orders) {
+      const m = d === "desc" ? -1 : 1
+      const x = pick(a, f)
+      const y = pick(b, f)
+      if (x > y) return m
+      if (x < y) return -m
+    }
+    return 0
   })
 }
+
+const encodePath = (p: string) => p.split("/").map(encodeURIComponent).join("/")
 
 export class Database {
   constructor(
@@ -47,12 +72,34 @@ export class Database {
     return new Collection(this, { collection: name })
   }
 
+  batch() {
+    return new WriteBatch(this)
+  }
+
+  async runTransaction<T>(fn: (tx: Transaction) => Promise<T>, retries = 5): Promise<T> {
+    for (let i = 0; i < retries; i++) {
+      const tx = new Transaction(this)
+      const out = await fn(tx)
+      try {
+        await tx.commit()
+        return out
+      } catch (e: any) {
+        if (e?.status !== 409 || i === retries - 1) throw e
+      }
+    }
+    throw new Error("tx_failed")
+  }
+
   watch(spec: Spec, cb: (docs: Doc[]) => void, onError?: (e: unknown) => void) {
     const ac = new AbortController()
     const map = new Map<string, Doc>()
     let wait = 1000
 
-    const emit = () => cb(sort([...map.values()], spec).slice(0, spec.limit ?? 50))
+    const emit = () => {
+      const sorted = sort([...map.values()], spec)
+      const n = spec.limit ?? 50
+      cb(spec.limitToLast ? sorted.slice(-n) : sorted.slice(0, n))
+    }
 
     const frame = (raw: string) => {
       let ev = ""
@@ -119,19 +166,49 @@ export class Query {
   }
 
   orderBy(field: string, dir: "asc" | "desc" = "asc") {
-    return new Query(this.db, { ...this.spec, orderBy: [field, dir] })
+    const prev = !this.spec.orderBy
+      ? []
+      : Array.isArray(this.spec.orderBy[0])
+        ? (this.spec.orderBy as Order[])
+        : [this.spec.orderBy as Order]
+    return new Query(this.db, { ...this.spec, orderBy: [...prev, [field, dir]] })
   }
 
   limit(n: number) {
-    return new Query(this.db, { ...this.spec, limit: n })
+    return new Query(this.db, { ...this.spec, limit: n, limitToLast: false })
+  }
+
+  limitToLast(n: number) {
+    return new Query(this.db, { ...this.spec, limit: n, limitToLast: true })
   }
 
   offset(n: number) {
     return new Query(this.db, { ...this.spec, offset: n })
   }
 
+  startAfter(...values: unknown[]) {
+    return new Query(this.db, { ...this.spec, startAfter: values })
+  }
+
+  startAt(...values: unknown[]) {
+    return new Query(this.db, { ...this.spec, startAt: values })
+  }
+
+  endBefore(...values: unknown[]) {
+    return new Query(this.db, { ...this.spec, endBefore: values })
+  }
+
+  endAt(...values: unknown[]) {
+    return new Query(this.db, { ...this.spec, endAt: values })
+  }
+
   get() {
     return this.db.request<Doc[]>("/query", "POST", this.spec)
+  }
+
+  async count() {
+    const r = await this.db.request<{ count: number }>("/count", "POST", this.spec)
+    return r.count
   }
 
   onSnapshot(cb: (docs: Doc[]) => void, onError?: (e: unknown) => void) {
@@ -141,7 +218,7 @@ export class Query {
 
 export class Collection extends Query {
   add(data: object) {
-    return this.db.request<Doc>(`/doc/${encodeURIComponent(this.spec.collection)}`, "POST", data)
+    return this.db.request<Doc>(`/doc/${encodePath(this.spec.collection)}`, "POST", data)
   }
 
   doc(id: string) {
@@ -150,18 +227,22 @@ export class Collection extends Query {
 }
 
 export class Ref {
-  constructor(private db: Database, private collection: string, readonly id: string) {}
+  constructor(readonly db: Database, readonly collectionName: string, readonly id: string) {}
 
   private get path() {
-    return `/doc/${encodeURIComponent(this.collection)}/${encodeURIComponent(this.id)}`
+    return `/doc/${encodePath(this.collectionName)}/${encodeURIComponent(this.id)}`
+  }
+
+  collection(name: string) {
+    return new Collection(this.db, { collection: `${this.collectionName}/${this.id}/${name}` })
   }
 
   get() {
     return this.db.request<Doc>(this.path).catch((e) => (e.status === 404 ? null : Promise.reject(e)))
   }
 
-  set(data: object) {
-    return this.db.request<Doc>(this.path, "PUT", data)
+  set(data: object, opts?: { merge?: boolean }) {
+    return this.db.request<Doc>(this.path, opts?.merge ? "PATCH" : "PUT", data)
   }
 
   update(data: object) {
@@ -170,5 +251,60 @@ export class Ref {
 
   delete() {
     return this.db.request<{ ok: true }>(this.path, "DELETE")
+  }
+
+  onSnapshot(cb: (doc: Doc | null) => void, onError?: (e: unknown) => void) {
+    return this.db.watch({ collection: this.collectionName, id: this.id }, (docs) => cb(docs[0] ?? null), onError)
+  }
+}
+
+type BatchOp = {
+  type: "set" | "update" | "delete"
+  collection: string
+  id: string
+  data?: object
+  merge?: boolean
+  precondition?: { exists?: boolean; updated_at?: string }
+}
+
+export class WriteBatch {
+  protected ops: BatchOp[] = []
+  constructor(protected db: Database) {}
+
+  set(ref: Ref, data: object, opts?: { merge?: boolean }) {
+    this.ops.push({ type: "set", collection: ref.collectionName, id: ref.id, data, merge: opts?.merge })
+    return this
+  }
+
+  update(ref: Ref, data: object) {
+    this.ops.push({ type: "update", collection: ref.collectionName, id: ref.id, data })
+    return this
+  }
+
+  delete(ref: Ref) {
+    this.ops.push({ type: "delete", collection: ref.collectionName, id: ref.id })
+    return this
+  }
+
+  commit() {
+    return this.db.request<{ results: unknown[] }>("/batch", "POST", { ops: this.ops })
+  }
+}
+
+export class Transaction extends WriteBatch {
+  private seen = new Map<string, { exists: boolean; updated_at?: string }>()
+
+  async get(ref: Ref) {
+    const doc = await ref.get()
+    this.seen.set(`${ref.collectionName}/${ref.id}`, doc ? { exists: true, updated_at: doc.updated_at } : { exists: false })
+    return doc
+  }
+
+  override commit() {
+    const ops = this.ops.map((op) => {
+      const pre = this.seen.get(`${op.collection}/${op.id}`)
+      return pre ? { ...op, precondition: pre } : op
+    })
+    return this.db.request<{ results: unknown[] }>("/batch", "POST", { ops })
   }
 }

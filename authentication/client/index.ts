@@ -1,4 +1,12 @@
-export type User = { id: string; email: string }
+export type User = {
+  id: string
+  email: string | null
+  phoneNumber: string | null
+  emailVerified: boolean
+  isAnonymous: boolean
+  displayName: string | null
+  photoUrl: string | null
+}
 type Session = { access: string; refresh: string; user: User }
 type Store = {
   getItem(k: string): string | null | Promise<string | null>
@@ -31,11 +39,11 @@ export class Auth {
     })
   }
 
-  private async post<T>(path: string, body: unknown): Promise<T> {
+  private async req<T>(path: string, method: string, body?: unknown, bearer?: string | null): Promise<T> {
     const r = await fetch(this.url + path, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body)
+      method,
+      headers: { "content-type": "application/json", ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body)
     })
     const j = await r.json().catch(() => ({}))
     if (!r.ok) throw Object.assign(new Error(j.error ?? r.statusText), { status: r.status })
@@ -49,23 +57,84 @@ export class Auth {
     this.listeners.forEach((f) => f(s?.user ?? null))
   }
 
-  async signUp(email: string, password: string) {
-    const s = await this.post<Session>("/signup", { email, password })
+  async signUp(email: string, password: string, displayName?: string) {
+    const s = await this.req<Session>("/signup", "POST", { email, password, displayName })
     await this.set(s)
     return s.user
   }
 
   async signIn(email: string, password: string) {
-    const s = await this.post<Session>("/signin", { email, password })
+    const s = await this.req<Session>("/signin", "POST", { email, password })
     await this.set(s)
     return s.user
+  }
+
+  async signInWithGoogle(idToken: string) {
+    const s = await this.req<Session>("/google", "POST", { idToken })
+    await this.set(s)
+    return s.user
+  }
+
+  sendPhoneOtp(phoneNumber: string) {
+    return this.req<{ verificationId: string }>("/phone/send", "POST", { phoneNumber })
+  }
+
+  async verifyPhoneOtp(verificationId: string, code: string) {
+    const s = await this.req<Session>("/phone/verify", "POST", { verificationId, code })
+    await this.set(s)
+    return s.user
+  }
+
+  async signInAnonymously() {
+    const s = await this.req<Session>("/anonymous", "POST", {})
+    await this.set(s)
+    return s.user
+  }
+
+  async sendEmailVerification() {
+    return this.req<{ ok: true }>("/verify-email/send", "POST", {}, await this.token())
+  }
+
+  confirmEmailVerification(token: string) {
+    return this.req<{ ok: true }>("/verify-email/confirm", "POST", { token })
+  }
+
+  requestPasswordReset(email: string) {
+    return this.req<{ ok: true }>("/password-reset/request", "POST", { email })
+  }
+
+  confirmPasswordReset(token: string, newPassword: string) {
+    return this.req<{ ok: true }>("/password-reset/confirm", "POST", { token, newPassword })
+  }
+
+  async changePassword(currentPassword: string, newPassword: string) {
+    return this.req<{ ok: true }>("/password/change", "POST", { currentPassword, newPassword }, await this.token())
+  }
+
+  async updateProfile(data: { displayName?: string; photoUrl?: string }) {
+    const u = await this.req<User>("/me", "PATCH", data, await this.token())
+    if (this.session) await this.set({ ...this.session, user: u })
+    return u
+  }
+
+  async reload() {
+    const t = await this.token()
+    if (!t || !this.session) return null
+    const u = await this.req<User>("/me", "GET", undefined, t)
+    await this.set({ ...this.session, user: u })
+    return u
+  }
+
+  async deleteAccount(password?: string) {
+    await this.req<{ ok: true }>("/me", "DELETE", { password }, await this.token())
+    await this.set(null)
   }
 
   async signOut() {
     await this.ready
     const s = this.session
     await this.set(null)
-    if (s) await this.post("/signout", { refresh: s.refresh }).catch(() => {})
+    if (s) await this.req("/signout", "POST", { refresh: s.refresh }).catch(() => {})
   }
 
   async user() {
@@ -86,7 +155,7 @@ export class Auth {
     const s = this.session
     if (!s) return null
     if (expiry(s.access) - Date.now() > 30000) return s.access
-    this.pending ??= this.post<Session>("/refresh", { refresh: s.refresh })
+    this.pending ??= this.req<Session>("/refresh", "POST", { refresh: s.refresh })
       .then(async (n) => {
         await this.set(n)
         return n
