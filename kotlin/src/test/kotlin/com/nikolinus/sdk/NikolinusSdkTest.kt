@@ -86,6 +86,16 @@ class NikolinusSdkTest {
         }
         assertEquals(3L, live?.getLong("commentCount"))
 
+        // Ephemeral Typing Indicator / Presence
+        val typing = nk.database.presence(chatId)
+        typing.set(mapOf("typing" to true, "name" to "Kotlin Pro"), ttlMs = 5000L)
+        val livePresence = withTimeout(5000) {
+            typing.watch { it.printStackTrace() }.first { it.containsKey(user.id) }
+        }
+        assertEquals(true, livePresence[user.id]?.get("typing"))
+        typing.clear()
+        assertTrue(typing.get().isEmpty())
+
         // Storage
         val ref = nk.storage.ref("avatars/${user.id}/hello.txt")
         val meta = ref.putBytes("kotlin storage".toByteArray(), "text/plain")

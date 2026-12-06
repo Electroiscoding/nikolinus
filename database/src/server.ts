@@ -4,6 +4,7 @@ import { streamSSE } from "hono/streaming"
 import { accessFilter, clearRuleCache, identify, migrate, MODES, rule, scope, sql, type Who } from "./core"
 import { applyOps, extractOps, initialData } from "./ops"
 import { countQuery, parse, PATH, select } from "./query"
+import { setPresence, snapshotPresence, subscribeDoc, subscribePresence } from "./realtime"
 
 await migrate()
 
@@ -222,6 +223,8 @@ app.post("/count", async (c) => {
   return c.json(row)
 })
 
+app.get("/health", (c) => c.json({ ok: true }))
+
 app.post("/watch", async (c) => {
   const q = await c.req.json().then(parse).catch(() => null)
   if (!q) return c.json({ error: "invalid" }, 400)
@@ -231,20 +234,65 @@ app.post("/watch", async (c) => {
   c.header("x-accel-buffering", "no")
   return streamSSE(c, async (s) => {
     const send = (event: string, d: unknown) => s.writeSSE({ event, data: JSON.stringify(d) })
-    const sub = await sql.listen("nk", (p) => {
-      const m = JSON.parse(p)
-      if (m.c !== q.collection || (q.id && m.id !== q.id)) return
-      select(q, sc, g.who, m.id)
-        .then(([r]) => (r ? send("upsert", flat(r)) : send("remove", { id: m.id })))
+    const unsub = await subscribeDoc(q.collection, (id) => {
+      if (q.id && id !== q.id) return
+      select(q, sc, g.who, id)
+        .then(([r]) => (r ? send("upsert", flat(r)) : send("remove", { id })))
         .catch(() => {})
     })
-    const initial = await select(q, sc, g.who)
-    await send("init", (q.limitToLast ? [...initial].reverse() : initial).map(flat))
-    for (let i = 0; i < 40 && !s.aborted; i++) {
-      await s.sleep(15000)
-      await send("ping", 1)
+    try {
+      const initial = await select(q, sc, g.who)
+      await send("init", (q.limitToLast ? [...initial].reverse() : initial).map(flat))
+      for (let i = 0; i < 40 && !s.aborted; i++) {
+        await s.sleep(15000)
+        await send("ping", 1)
+      }
+    } finally {
+      unsub()
     }
-    await sub.unlisten()
+  })
+})
+
+app.post("/presence", async (c) => {
+  const who = await identify(c.req.header("authorization"), c.req.header("x-service-key"))
+  const actor = who.uid ?? (who.admin ? "admin" : null)
+  if (!actor) return c.json({ error: "denied" }, 401)
+  const b = await c.req.json().catch(() => null)
+  if (!b || typeof b.channel !== "string" || !PATH.test(b.channel)) return c.json({ error: "invalid" }, 400)
+  const state = b.state == null ? null : typeof b.state === "object" && !Array.isArray(b.state) ? b.state : undefined
+  if (state === undefined) return c.json({ error: "invalid" }, 400)
+  setPresence(b.channel, actor, state, Number(b.ttlMs) || 10000)
+  return c.json({ ok: true })
+})
+
+app.get("/presence/:channel", async (c) => {
+  const who = await identify(c.req.header("authorization"), c.req.header("x-service-key"))
+  if (!who.uid && !who.admin) return c.json({ error: "denied" }, 401)
+  const channel = c.req.param("channel")
+  if (!PATH.test(channel)) return c.json({ error: "invalid" }, 400)
+  return c.json(snapshotPresence(channel))
+})
+
+app.post("/presence/watch", async (c) => {
+  const who = await identify(c.req.header("authorization"), c.req.header("x-service-key"))
+  if (!who.uid && !who.admin) return c.json({ error: "denied" }, 401)
+  const b = await c.req.json().catch(() => null)
+  if (!b || typeof b.channel !== "string" || !PATH.test(b.channel)) return c.json({ error: "invalid" }, 400)
+  c.header("x-accel-buffering", "no")
+  return streamSSE(c, async (s) => {
+    const send = (event: string, d: unknown) => s.writeSSE({ event, data: JSON.stringify(d) })
+    const unsub = subscribePresence(b.channel, (ev, d) => {
+      send(ev, d).catch(() => {})
+    })
+    try {
+      await send("init", snapshotPresence(b.channel))
+      for (let i = 0; i < 40 && !s.aborted; i++) {
+        await s.sleep(15000)
+        await send("ping", 1)
+      }
+    } finally {
+      unsub()
+    }
   })
 })
 

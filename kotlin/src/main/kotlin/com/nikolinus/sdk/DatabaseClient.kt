@@ -90,9 +90,13 @@ class DatabaseClient(
     }
 
     internal suspend fun requestJson(path: String, method: String = "POST", body: Any? = null): String =
-        Http.request("${baseUrl.trimEnd('/')}$path", method, body, headers())
+        Http.request(requestUrl(path), method, body, headers())
+
+    internal fun requestUrl(path: String): String = "${baseUrl.trimEnd('/')}$path"
 
     fun collection(name: String): CollectionRef = CollectionRef(this, QuerySpec(collection = name))
+
+    fun presence(channel: String): PresenceRef = PresenceRef(this, channel)
 
     fun batch(): WriteBatch = WriteBatch(this)
 
@@ -303,5 +307,95 @@ class Transaction internal constructor(db: DatabaseClient) : WriteBatch(db) {
             if (pre != null) op.copy(precondition = pre) else op
         }
         db.requestJson("/batch", "POST", mapOf("ops" to withPre))
+    }
+}
+
+class PresenceRef internal constructor(
+    private val db: DatabaseClient,
+    val channel: String
+) {
+    private val presenceMapType = object : TypeToken<Map<String, Map<String, Any?>>>() {}.type
+    private val upsertType = object : TypeToken<Map<String, Any?>>() {}.type
+
+    suspend fun set(state: Map<String, Any?>, ttlMs: Long = 10_000L) {
+        db.requestJson("/presence", "POST", mapOf("channel" to channel, "state" to state, "ttlMs" to ttlMs))
+    }
+
+    suspend fun clear() {
+        db.requestJson("/presence", "POST", mapOf("channel" to channel, "state" to null))
+    }
+
+    suspend fun get(): Map<String, Map<String, Any?>> {
+        val text = db.requestJson("/presence/${db.encodePath(channel)}", "GET")
+        return Http.gson.fromJson(text, presenceMapType)
+    }
+
+    fun watch(onError: ((Throwable) -> Unit)? = null): Flow<Map<String, Map<String, Any?>>> = callbackFlow {
+        val targetChannel = this@PresenceRef.channel
+        val state = LinkedHashMap<String, Map<String, Any?>>()
+        val activeCall = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>(null)
+        val job = launch(Dispatchers.IO) {
+            var waitMs = 1000L
+            while (isActive) {
+                try {
+                    val hdrs = db.headers()
+                    val body = Http.gson.toJson(mapOf("channel" to targetChannel)).toRequestBody(Http.JSON_MEDIA)
+                    val req = Request.Builder().url(db.requestUrl("/presence/watch")).post(body).apply {
+                        hdrs.forEach { (k, v) -> header(k, v) }
+                        header("accept-encoding", "identity")
+                    }.build()
+                    val call = Http.client.newCall(req)
+                    activeCall.set(call)
+                    call.execute().use { res ->
+                        if (!res.isSuccessful || res.body == null) throw NikolinusException(res.code, res.body?.string() ?: res.message)
+                        waitMs = 1000L
+                        val source = res.body!!.source()
+                        var ev = ""
+                        val data = StringBuilder()
+                        while (isActive) {
+                            val line = source.readUtf8Line() ?: break
+                            when {
+                                line.startsWith("event:") -> ev = line.removePrefix("event:").trim()
+                                line.startsWith("data:") -> data.append(line.removePrefix("data:").trimStart())
+                                line.isEmpty() -> {
+                                    val payload = data.toString()
+                                    data.clear()
+                                    when (ev) {
+                                        "init" -> {
+                                            state.clear()
+                                            val m: Map<String, Map<String, Any?>> = Http.gson.fromJson(payload, presenceMapType)
+                                            state.putAll(m)
+                                            trySend(state.toMap())
+                                        }
+                                        "upsert" -> {
+                                            val u: Map<String, Any?> = Http.gson.fromJson(payload, upsertType)
+                                            val uid = u["uid"] as String
+                                            @Suppress("UNCHECKED_CAST")
+                                            state[uid] = u["state"] as Map<String, Any?>
+                                            trySend(state.toMap())
+                                        }
+                                        "remove" -> {
+                                            val uid = JsonParser.parseString(payload).asJsonObject.get("uid").asString
+                                            state.remove(uid)
+                                            trySend(state.toMap())
+                                        }
+                                    }
+                                    ev = ""
+                                }
+                            }
+                        }
+                    }
+                } catch (e: Throwable) {
+                    if (!isActive) break
+                    onError?.invoke(e)
+                    delay(waitMs)
+                    waitMs = min(waitMs * 2, 30_000L)
+                }
+            }
+        }
+        awaitClose {
+            activeCall.get()?.cancel()
+            job.cancel()
+        }
     }
 }

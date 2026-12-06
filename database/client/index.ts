@@ -72,6 +72,10 @@ export class Database {
     return new Collection(this, { collection: name })
   }
 
+  presence(channel: string) {
+    return new PresenceRef(this, channel)
+  }
+
   batch() {
     return new WriteBatch(this)
   }
@@ -306,5 +310,79 @@ export class Transaction extends WriteBatch {
       return pre ? { ...op, precondition: pre } : op
     })
     return this.db.request<{ results: unknown[] }>("/batch", "POST", { ops })
+  }
+}
+
+export class PresenceRef {
+  constructor(private db: Database, readonly channel: string) {}
+
+  set(state: Record<string, unknown>, ttlMs = 10000) {
+    return this.db.request<{ ok: true }>("/presence", "POST", { channel: this.channel, state, ttlMs })
+  }
+
+  clear() {
+    return this.db.request<{ ok: true }>("/presence", "POST", { channel: this.channel, state: null })
+  }
+
+  get() {
+    return this.db.request<Record<string, Record<String, unknown>>>(`/presence/${encodeURIComponent(this.channel)}`)
+  }
+
+  watch(cb: (members: Record<string, Record<string, unknown>>) => void, onError?: (e: unknown) => void) {
+    const ac = new AbortController()
+    let map: Record<string, Record<String, unknown>> = {}
+    let wait = 1000
+    const frame = (raw: string) => {
+      let ev = ""
+      let data = ""
+      for (const l of raw.split("\n")) {
+        if (l.startsWith("event: ")) ev = l.slice(7)
+        else if (l.startsWith("data: ")) data += l.slice(6)
+      }
+      if (ev === "init") map = JSON.parse(data)
+      else if (ev === "upsert") {
+        const d = JSON.parse(data)
+        map = { ...map, [d.uid]: d.state }
+      } else if (ev === "remove") {
+        const { [JSON.parse(data).uid]: _, ...rest } = map
+        map = rest
+      } else return
+      cb(map)
+    }
+    const loop = async () => {
+      while (!ac.signal.aborted) {
+        try {
+          const res = await fetch(this.db.url + "/presence/watch", {
+            method: "POST",
+            headers: await this.db.headers(),
+            body: JSON.stringify({ channel: this.channel }),
+            signal: ac.signal
+          })
+          if (!res.ok || !res.body) throw new Error(String(res.status))
+          wait = 1000
+          const reader = res.body.getReader()
+          const dec = new TextDecoder()
+          let buf = ""
+          for (;;) {
+            const { value, done } = await reader.read()
+            if (done) break
+            buf += dec.decode(value, { stream: true })
+            let i: number
+            while ((i = buf.indexOf("\n\n")) >= 0) {
+              frame(buf.slice(0, i))
+              buf = buf.slice(i + 2)
+            }
+          }
+        } catch (e) {
+          if (!ac.signal.aborted) {
+            onError?.(e)
+            wait = Math.min(wait * 2, 30000)
+          }
+        }
+        if (!ac.signal.aborted) await new Promise((r) => setTimeout(r, wait))
+      }
+    }
+    void loop()
+    return () => ac.abort()
   }
 }

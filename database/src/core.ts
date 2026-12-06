@@ -2,7 +2,7 @@ import postgres from "postgres"
 import { jwtVerify } from "jose"
 import { timingSafeEqual } from "node:crypto"
 
-export const sql = postgres(process.env.DATABASE_URL!, { max: 20 })
+export const sql = postgres(process.env.DATABASE_URL!, { max: Number(process.env.PG_POOL_MAX) || 50 })
 
 const key = new TextEncoder().encode(process.env.JWT_SECRET!)
 const service = process.env.SERVICE_KEY ?? ""
@@ -26,6 +26,8 @@ export const migrate = () =>
     );
     create index if not exists documents_owner on documents (collection, owner);
     create index if not exists documents_created on documents (collection, created_at);
+    create index if not exists documents_updated on documents (collection, updated_at);
+    create index if not exists documents_ts on documents (collection, (data->>'timestamp'));
     create index if not exists documents_data on documents using gin (data jsonb_path_ops);
     create table if not exists rules (
       collection text primary key,
